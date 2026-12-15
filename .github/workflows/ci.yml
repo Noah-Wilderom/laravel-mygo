@@ -5,6 +5,7 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -35,6 +36,14 @@ jobs:
       - name: Run tests with race detection
         if: matrix.check == 'test'
         run: go test -race ./...
+      - name: Exercise the system webview
+        if: matrix.check == 'test'
+        env:
+          WEBKIT_DISABLE_DMABUF_RENDERER: '1'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkitgtk-6.0-4 xvfb xauth
+          xvfb-run -a go test -tags webview -count=1 -timeout 60s ./examples/webview
       - name: Check reachable vulnerabilities against the Go vulnerability database
         if: matrix.check == 'security'
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...

@@ -15,7 +15,7 @@ return desktop.Render(r, pages.Inbox, InboxProps{Messages: messages})
 
 This community package borrows the page-and-props convention from Inertia. Go checks the page signature at compile time. The props stay in memory, so a page can take an ordinary Go struct without a serialization layer.
 
-**[Quick start](#quick-start) · [Add a page](#add-a-page) · [Forms](#forms-and-validation) · [Webview](#webview) · [Testing](#testing-without-a-display) · [Rendering](#rendering-and-distribution)**
+**[Quick start](#quick-start) · [Pages](#add-a-page) · [Forms](#forms-and-validation) · [Laravel services](#laravel-services) · [Webview](#webview) · [Testing](#testing-without-a-display) · [Live data and self-updates](docs/updates.md) · [Distribution](#rendering-and-distribution)**
 
 ## Quick start
 
@@ -146,6 +146,26 @@ ui.Text(router.Message)
 | `router.Message()` | Shows Laravel's 422 summary or a request error. The previous page stays visible. Redirects and arbitrary JSON responses are unsupported. |
 | `router.Busy()` | Reactive flag for disabling buttons and inputs while work is pending. |
 
+## Laravel services
+
+`desktop.Routes` adds routes to the app you boot. Keep your existing `laravel.Options`, including drivers, migrations, services, listeners, middleware, commands and other packages. Handlers receive the real Laravel request, so use it as the context for models, queries, validation, policies, cache, storage, mail and notifications. Outside requests, derive a context with `app.Context(ctx)`. A context does not grant a worker the identity of a logged-in user.
+
+For [sessions](https://laravel.com/go/docs/session) and [authentication](https://laravel.com/go/docs/authentication), configure a stable `APP_KEY` per installation and opt into the web middleware group:
+
+```go
+Packages: []laravel.Package{desktop.Routes(routes.Desktop).WithSession()},
+```
+
+Start on a GET. Each native router retains its own cookies in memory and sends the encrypted XSRF token on subsequent requests. Laravel validates the token, rotates cookies and controls the session store. Closing the router loses its cookies. `desktop.Dispatch` always starts a fresh session. Install your `auth.Session[User]` middleware and user provider as described in the Laravel guide. Use `web.NoContent()` after a native action rather than redirecting to a browser page. See the [session isolation test](session_test.go).
+
+Use Laravel's own CLI for migrations, generators, scheduling and queue workers. Starting a window does not run these commands or expose an HTTP or WebSocket server. Configure external drivers separately. A remote webhook, OAuth callback or another process cannot connect to the in-memory desktop router. Keep credentials for privileged services on a server you control, never in a distributed binary.
+
+### Live data and self-updates
+
+Register `desktop.Live[OrderShipped]()` in `Packages`, then call `desktop.On(router, func(e OrderShipped) { status.Set(e.Number) })` inside the page. Laravel dispatches events after commit. Navigating away removes the listener. Use `desktop.Forward` for explicitly selected webview events. [See the design and examples](docs/updates.md) for transaction boundaries, JavaScript and cross-process work.
+
+For signed **application** updates, call `desktop.Updater.Init(updater.Options{})` before starting either window. It stays disabled without a configured feed and public key. `desktop.Updater.CheckAndInstall()` opens MyGo's interactive check. [Set up signing and publish an update](docs/updates.md#signed-releases-come-from-mygo).
+
 ## Webview
 
 Use this mode for an HTML frontend. It requires WebKitGTK 6 on Linux, WKWebView on macOS or WebView2 on Windows. Try the [webview example](examples/webview/main.go):
@@ -166,7 +186,7 @@ return desktop.RunWebView(app, "/", mygo.WindowOptions{
 
 `RunWebView` owns the `mygo` protocol until the event loop exits. It replaces MyGo's default frontend file handler. Serve your built JS, CSS and images through Laravel, use relative URLs and leave MyGo's `devUrl` unset so the initial page reaches Laravel. Only load content you trust in the application origin.
 
-For React, register [Laravel's Inertia middleware](https://laravel.com/go/docs/inertia) and return Inertia responses from your web routes. This package supplies the window and request transport. It does not bundle React, build assets or emulate browser cookies. Verify authentication, redirects, session cookies and CSRF handling on each target engine before shipping. The [frontend origin differs by platform](https://github.com/egoist/mygo/blob/v1.0.0-beta.13/docs/frontend.md#how-pages-load).
+For React, use the [Inertia React starter](https://github.com/Noah-Wilderom/laravel-go-mygo-inertia) or register [Laravel's Inertia middleware](https://laravel.com/go/docs/inertia) and return Inertia responses from your web routes. This package supplies the window and request transport. It does not bundle React, build assets or emulate browser cookies. Verify authentication, redirects, session cookies and CSRF handling on each target engine before shipping. The [frontend origin differs by platform](https://github.com/egoist/mygo/blob/v1.0.0-beta.13/docs/frontend.md#how-pages-load).
 
 ## Testing without a display
 
@@ -176,9 +196,34 @@ cd laravel-mygo
 go test -race ./...
 ```
 
-[`TestGreeting`](examples/greeting/main_test.go) mounts a real Laravel application in MyGo's `ui.NewTester`, submits invalid and valid input and checks the rendered text. For a handler-only check, `desktop.Dispatch(app, "GET", "/", nil)` returns a page function or an error without opening a window.
+Import `github.com/Noah-Wilderom/laravel-mygo/desktoptest`. [`TestGreeting`](examples/greeting/main_test.go) mounts a real Laravel application in MyGo's `ui.NewTester`, submits invalid and valid input and checks the rendered text:
+
+```go
+t.Cleanup(func() { app.Close() })
+w := desktoptest.Open(t, app, "/").AssertSee("Hello, world!")
+w.Click("Greet").AssertSee("The name field is required.")
+w.Type("Name", "Ada").Click("Greet").AssertSee("Hello, Ada!")
+```
+
+Each action waits for router work and advances a frame. `w.Settle()` drains UI callbacks after a synchronous event. Wait for any external producer separately. `w.View` exposes MyGo's keyboard, pointer and layout helpers. `w.AssertOpened(url)` checks an external link without opening a browser. For a handler-only check, `desktop.Dispatch(app, "GET", "/", nil)` returns a page function or an error without opening a window.
 
 If you manage windows yourself, create one `desktop.New(app)` router per window. Call `router.Mount("/")` inside `ui.View`. After the event loop exits, call `router.Wait()` before closing Laravel. `desktop.Run` handles this for a single window.
+
+### Run a real webview test
+
+Use a separate `//go:build webview` test file. Give `TestMain` the same `func() error` that starts your application. `Eval` waits for the first document load and lets you await a DOM change or an Inertia event. Tests share the window, so do not run them in parallel.
+
+```go
+func TestMain(m *testing.M) { desktoptest.RunWebView(m, run) }
+
+func TestTitle(t *testing.T) {
+    if got := desktoptest.Eval(t, `return document.title;`); got != "Inbox" {
+        t.Fatalf("unexpected title: %v", got)
+    }
+}
+```
+
+Run `go test -tags webview -count=1 .` in a graphical session. On headless Ubuntu with WebKitGTK 6, Xvfb and xauth, run `xvfb-run -a go test -tags webview -count=1 ./examples/webview` in this checkout. The [example](examples/webview/main_test.go) checks a real Laravel fetch and delivery of a typed event to JavaScript.
 
 ## Rendering and distribution
 
@@ -192,3 +237,7 @@ go tool mygo build
 ```
 
 See [MyGo distribution](https://github.com/egoist/mygo/blob/v1.0.0-beta.13/docs/distribution.md) for installers and signing.
+
+### Releasing this Go module
+
+Run `goreleaser check` and `goreleaser release --snapshot --clean` locally with GoReleaser v2. A maintainer can then push a semantic version tag such as `v0.1.0`. The [release workflow](.github/workflows/release.yml) reruns lint, tests and vulnerability checks before publishing release notes and a versioned `go get` command. Prerelease tags produce prereleases. The tag identifies the Go module source, so there are no app binaries or installer keys in this workflow. Each consuming app owns its signed distribution.

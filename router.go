@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
+	"go.laravel.com/cookie"
 	"go.laravel.com/routing"
 	"go.laravel.com/web"
 )
@@ -25,9 +27,21 @@ const prefix = "/desktop"
 type Routes func(*routing.Router, *config.Config)
 
 func (routes Routes) Register(app *laravel.Registrar) error {
-	app.Bare(func(root *routing.Router, cfg *config.Config) {
-		routes(root.Prefix(prefix).Middleware(web.MiddlewareFunc(localOnly)), cfg)
-	})
+	app.Bare(routes.mount)
+	return nil
+}
+
+func (routes Routes) mount(root *routing.Router, cfg *config.Config) {
+	routes(root.Prefix(prefix).Middleware(web.MiddlewareFunc(localOnly)), cfg)
+}
+
+// WithSession uses Laravel's web middleware, including session and CSRF protection.
+func (routes Routes) WithSession() laravel.Package { return sessionRoutes{routes} }
+
+type sessionRoutes struct{ Routes }
+
+func (routes sessionRoutes) Register(app *laravel.Registrar) error {
+	app.Web(routes.mount)
 	return nil
 }
 
@@ -54,6 +68,7 @@ func Render[T any](r *web.Request, view func(*Router, T), props T) *web.Response
 // Router owns navigation and form state for one native window.
 type Router struct {
 	app     *laravel.App
+	cookies *cookiejar.Jar
 	workers sync.WaitGroup
 	page    *ui.Signal[*Page]
 	busy    *ui.Signal[bool]
@@ -62,7 +77,10 @@ type Router struct {
 	drafts  map[string]*ui.Signal[string]
 }
 
-func New(app *laravel.App) *Router     { return &Router{app: app} }
+func New(app *laravel.App) *Router {
+	jar, _ := cookiejar.New(nil)
+	return &Router{app: app, cookies: jar}
+}
 func (router *Router) Wait()           { router.workers.Wait() }
 func (router *Router) Busy() bool      { return router.busy.Get() }
 func (router *Router) Message() string { return router.message.Get() }
@@ -111,11 +129,11 @@ func (router *Router) request(method, path string, input any) {
 	window := ui.Current()
 	current := router.path
 	router.workers.Go(func() {
-		page, err := Dispatch(router.app, method, path, input)
+		page, err := router.dispatch(method, path, input)
 		created := method == http.MethodPost && err == nil
 		if err == nil && page == nil && method != http.MethodGet {
 			path = current
-			page, err = Dispatch(router.app, http.MethodGet, path, nil)
+			page, err = router.dispatch(http.MethodGet, path, nil)
 			if err != nil {
 				err = fmt.Errorf("Saved, but refresh failed: %w", err)
 			}
@@ -137,6 +155,10 @@ func (router *Router) request(method, path string, input any) {
 
 // Dispatch runs the real middleware and validation stack in memory.
 func Dispatch(app *laravel.App, method, path string, input any) (Page, error) {
+	return New(app).dispatch(method, path, input)
+}
+
+func (router *Router) dispatch(method, path string, input any) (Page, error) {
 	if !strings.HasPrefix(path, "/") {
 		return nil, errors.New("desktop paths must start with /")
 	}
@@ -148,15 +170,22 @@ func Dispatch(app *laravel.App, method, path string, input any) (Page, error) {
 		}
 	}
 	ctx := context.WithValue(context.Background(), outlet{}, &page)
-	base := strings.TrimRight(app.Config().App.URL, "/")
+	base := strings.TrimRight(router.app.Config().App.URL, "/")
 	req, err := http.NewRequestWithContext(ctx, method, base+prefix+path, &body)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
+	for _, c := range router.cookies.Cookies(req.URL) {
+		req.AddCookie(c)
+		if c.Name == "XSRF-TOKEN" {
+			req.Header.Set("X-XSRF-TOKEN", cookie.Unescape(c.Value))
+		}
+	}
 	rec := httptest.NewRecorder()
-	app.ServeHTTP(rec, req)
+	router.app.ServeHTTP(rec, req)
+	router.cookies.SetCookies(req.URL, rec.Result().Cookies())
 	if rec.Code == http.StatusUnprocessableEntity {
 		var problem struct {
 			Message string `json:"message"`

@@ -4,8 +4,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	desktop "github.com/Noah-Wilderom/laravel-mygo"
-	"github.com/egoist/mygo/ui"
+	"github.com/Noah-Wilderom/laravel-mygo/desktoptest"
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 	"go.laravel.com/routing"
@@ -22,7 +21,7 @@ func TestGreeting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer app.Close()
+	t.Cleanup(func() { app.Close() })
 	for path, want := range map[string]int{"/desktop": 404, "/api/status": 200} {
 		rec := httptest.NewRecorder()
 		app.ServeHTTP(rec, httptest.NewRequest("GET", "http://localhost"+path, nil))
@@ -30,32 +29,10 @@ func TestGreeting(t *testing.T) {
 			t.Fatalf("%s: got %d, want %d", path, rec.Code, want)
 		}
 	}
-	router := desktop.New(app)
-	view := ui.NewTester(func() { router.Mount("/") }, 420, 280)
-	defer view.Close()
-	defer router.Wait()
-	check := func(want string) {
-		t.Helper()
-		router.Wait()
-		view.Frame()
-		if !view.HasText(want) {
-			t.Fatalf("want %q in %q", want, view.Texts())
-		}
-	}
-	check("Hello, world!")
-	if err := view.Click("Greet"); err != nil {
-		t.Fatal(err)
-	}
-	check("The name field is required.")
-	if err := view.Click("Name"); err != nil {
-		t.Fatal(err)
-	}
-	view.Type("Ada")
-	if err := view.Click("Greet"); err != nil {
-		t.Fatal(err)
-	}
-	check("Hello, Ada!")
-	if router.Draft().Peek() != "" || router.Message() != "" {
+	w := desktoptest.Open(t, app, "/").AssertSee("Hello, world!")
+	w.Click("Greet").AssertSee("The name field is required.")
+	w.Type("Name", "Ada").Click("Greet").AssertSee("Hello, Ada!").AssertMissing("The name field is required.")
+	if w.Router.Draft().Peek() != "" || w.Router.Message() != "" {
 		t.Fatal("successful POST did not reset the form")
 	}
 }

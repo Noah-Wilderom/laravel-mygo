@@ -1,0 +1,16 @@
+version: 2
+project_name: laravel-mygo
+builds:
+  - skip: true
+checksum:
+  disable: true
+release:
+  prerelease: auto
+  header: |
+    Install this version:
+
+    ```sh
+    go get github.com/Noah-Wilderom/laravel-mygo@{{ .Tag }}
+    ```
+changelog:
+  sort: asc
