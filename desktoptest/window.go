@@ -3,11 +3,13 @@
 package desktoptest
 
 import (
+	"net/http"
 	"testing"
 
 	desktop "github.com/Noah-Wilderom/laravel-mygo"
 	"github.com/egoist/mygo/ui"
 	laravel "go.laravel.com"
+	"go.laravel.com/laraveltest"
 )
 
 // Window exposes the underlying tester for keyboard, pointer and layout assertions.
@@ -20,7 +22,27 @@ type Window struct {
 // Open mounts a native page. The test retains ownership of app.
 func Open(t testing.TB, app *laravel.App, path string) *Window {
 	t.Helper()
-	w := &Window{t: t, Router: desktop.New(app)}
+	return mount(t, desktop.New(app), path)
+}
+
+// Visit uses the same test client as a Laravel feature test, including ActingAs and fakes.
+func Visit(t testing.TB, client *laraveltest.Client, path string) *Window {
+	t.Helper()
+	client = client.WithoutRedirects()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		res := client.Do(r)
+		for key, values := range res.Header {
+			w.Header()[key] = values
+		}
+		w.WriteHeader(res.Status)
+		_, _ = w.Write([]byte(res.Body))
+	})
+	return mount(t, desktop.NewWithHandler(client.Context(), handler), path)
+}
+
+func mount(t testing.TB, router *desktop.Router, path string) *Window {
+	t.Helper()
+	w := &Window{t: t, Router: router}
 	w.View = ui.NewTester(func() { w.Router.Mount(path) }, 800, 600)
 	t.Cleanup(func() { w.Router.Wait(); w.View.Close() })
 	return w.Settle()

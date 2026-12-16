@@ -6,9 +6,9 @@ Keep application data and executable updates separate. An event can change the c
 
 **Decision:** use [Laravel events](https://laravel.com/go/docs/events) as the source of truth instead of introducing a second event loop, polling the database, or running a WebSocket server inside the app. A page can update a signal without losing input focus or reloading its entire widget tree.
 
-1. Register `desktop.Live[OrderShipped]()` alongside `desktop.Routes` in `laravel.Options.Packages`. Registration creates one typed channel per application, not a process-wide event log.
+1. Register `desktop.Live[OrderShipped]()` in `laravel.Options.Packages`. Registration creates one typed channel per application.
 2. Call `event.Dispatch(ctx, OrderShipped{...})` from a handler, job or service. `laravel.Listen` waits for a successful transaction commit. Pass the transaction context if the change belongs to a transaction.
-3. Call `desktop.On(router, func(e OrderShipped) { ... })` inside the native page. Each mounted subscriber gets the event on its own UI thread. Leaving the page removes its subscription and invalidates pending callbacks. Treat event payloads as immutable.
+3. Call `desktop.On(func(e OrderShipped) { ... })` inside the native page. Each mounted subscriber gets the event on its own UI thread. Leaving the page removes its subscription and invalidates pending callbacks. Treat event payloads as immutable.
 4. To reach JavaScript, explicitly register `desktop.Forward` with a typed MyGo event in `Options.Listeners`. Forward only data safe for **every trusted window**. Nothing forwards database models, internal events or credentials automatically.
 
 ```go
@@ -16,7 +16,7 @@ type OrderShipped struct { Number string `json:"number"` }
 
 // Native page
 status := ui.NewSignal("Waiting for shipment")
-desktop.On(router, func(e OrderShipped) { status.Set("Shipped: " + e.Number) })
+desktop.On(func(e OrderShipped) { status.Set("Shipped: " + e.Number) })
 ui.Text(status)
 
 // In a webview application, declare the event once at package scope.
@@ -57,7 +57,7 @@ The [Wails v3 updater](https://github.com/wailsapp/wails/tree/master/v3/pkg/upda
 
 For an HTTPS directory, replace `github` with `"url": "https://downloads.example.com/orders"`. The release feed cannot replace the public key compiled into the app.
 
-3. Before `desktop.Run` or `desktop.RunWebView`, call `desktop.Updater.Init(updater.Options{Interval: 24 * time.Hour})` with `github.com/egoist/mygo/plugins/updater`. Use `DisableAutomaticChecks: true` for manual checks only. For a user action, call `desktop.Updater.CheckAndInstall()` from a button or use `updater.MenuItem()` after initialization. The native window handles release notes, progress, skipping, consent and relaunch. No second installer runs alongside it.
+3. `desktop.Launch` initializes the updater automatically. For custom windows, before `desktop.Run` or `desktop.RunWebView`, call `desktop.Updater.Init(updater.Options{Interval: 24 * time.Hour})` with `github.com/egoist/mygo/plugins/updater`. Use `DisableAutomaticChecks: true` for manual checks only. For a user action, call `desktop.Updater.CheckAndInstall()` from a button or use `updater.MenuItem()` after initialization. The native window handles release notes, progress, skipping, consent and relaunch.
 4. For each release, bump `version` and build with `MYGO_UPDATER_PRIVATE_KEY` supplied by your secret store. `go tool mygo build -upload` creates a GitHub draft. Review the signed archives and platform manifests before publishing. Test an upgrade from a previous signed build on each platform. Keep signing keys out of pull-request workflows.
 
 For a custom UI, use `desktop.Updater.Check(ctx)` on a worker instead of starting the automatic plugin. A nil update and nil error means current. Show the version and release notes and obtain consent before calling `update.Install(ctx, progress)`. Only relaunch after a successful install. MyGo handles signature checks, staging and rollback. A failed or cancelled check must never trigger installation. Avoid concurrent checks from two UIs.

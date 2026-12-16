@@ -22,25 +22,26 @@ import (
 func TestLivePage(t *testing.T) {
 	type changed struct{ Text string }
 	var calls int
-	routes := desktop.Routes(func(route *routing.Router, _ *config.Config) {
+	routes := func(route *routing.Router, _ *config.Config) {
 		route.Get("/", func(r *web.Request) *web.Response {
-			return desktop.Render(r, func(router *desktop.Router, initial string) {
+			return desktop.Render(func(initial string) {
 				text := ui.NewSignal(initial)
-				desktop.On(router, func(e changed) { calls++; text.Set(e.Text) })
+				desktop.On(func(e changed) { calls++; text.Set(e.Text) })
 				ui.Column().Children(func() {
 					ui.Text(text)
-					ui.Button("Leave").OnClick(func() { router.Visit("/away") })
+					ui.Button("Leave").OnClick(func() { desktop.Current().Visit("/away") })
 				})
 			}, "Waiting")
 		})
 		route.Get("/away", func(r *web.Request) *web.Response {
-			return desktop.Render(r, func(_ *desktop.Router, s string) { ui.Text(s) }, "Away")
+			return desktop.Render(func(s string) { ui.Text(s) }, "Away")
 		})
-	})
+	}
 	app, err := laravel.New(laravel.Options{
 		Env:      config.NewEnv(map[string]string{"APP_BASE_PATH": t.TempDir(), "DATABASE_URL": "sqlite::memory:"}),
 		Drivers:  []db.Driver{sqlite.Driver},
-		Packages: []laravel.Package{routes, desktop.Live[changed]()},
+		Routes:   laravel.Routes{Bare: routes},
+		Packages: []laravel.Package{desktop.Live[changed]()},
 	})
 	if err != nil {
 		t.Fatal(err)

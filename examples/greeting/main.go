@@ -42,9 +42,9 @@ func (f *Greeting) Rules() validation.Rules {
 func options() laravel.Options {
 	var message atomic.Value
 	message.Store("Hello, world!")
-	routes := desktop.Routes(func(route *routing.Router, _ *config.Config) {
+	routes := func(route *routing.Router, _ *config.Config) {
 		route.Get("/", func(r *web.Request) *web.Response {
-			return desktop.Render(r, welcome, message.Load().(string))
+			return desktop.Render(welcome, message.Load().(string))
 		})
 		route.Post("/greet", func(r *web.Request) *web.Response {
 			form, err := r.Validate[Greeting]()
@@ -54,11 +54,12 @@ func options() laravel.Options {
 			message.Store("Hello, " + form.Name + "!")
 			return web.NoContent()
 		})
-	})
-	return laravel.Options{Packages: []laravel.Package{routes}}
+	}
+	return laravel.Options{Routes: laravel.Routes{Bare: routes}}
 }
 
-func welcome(router *desktop.Router, message string) {
+func welcome(message string) {
+	router := desktop.Current()
 	name := router.Draft()
 	submit := func() { router.Submit("POST", "/greet", Greeting{Name: name.Peek()}) }
 	ui.Column().Style(s.Width(s.Fill), s.Padding(32), s.Gap(14)).Children(func() {

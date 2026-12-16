@@ -1,13 +1,69 @@
 package desktop
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
 	"github.com/egoist/mygo/ui"
 	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/crypt"
 )
+
+// Launch boots the application's usual Laravel options for a native window.
+func Launch(options laravel.Options) error {
+	if mygo.App.IsPackaged() && options.Env == nil && options.Config == nil {
+		dir, err := mygo.App.Path(mygo.PathUserData)
+		if err != nil {
+			return err
+		}
+		options.Env, err = installedEnv(dir)
+		if err != nil {
+			return err
+		}
+	}
+	app, err := laravel.New(options)
+	if err != nil {
+		return err
+	}
+	defer app.Close()
+	if err := Updater.Init(updater.Options{}); err != nil {
+		return err
+	}
+	return Run(app, "/", mygo.WindowOptions{Width: 900, Height: 680})
+}
+
+// Installed apps must not load a .env from an arbitrary working directory.
+func installedEnv(dir string) (*config.Env, error) {
+	env := config.ReadEnv(dir).With(map[string]string{"APP_BASE_PATH": dir})
+	if env.String("APP_KEY", "") != "" || env.Err() != nil {
+		return env, env.Err()
+	}
+	path := filepath.Join(dir, "app.key")
+	key, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return nil, err
+		}
+		key = []byte(crypt.GenerateKey(crypt.AES256CBC))
+		_, err = f.Write(key)
+		if closeErr := f.Close(); err != nil || closeErr != nil {
+			return nil, errors.Join(err, closeErr)
+		}
+	} else if err != nil {
+		return nil, err
+	}
+	if len(key) == 0 {
+		return nil, fmt.Errorf("empty Laravel key file: %s", path)
+	}
+	return env.With(map[string]string{"APP_KEY": string(key)}), nil
+}
 
 // Run starts MyGo on the main thread with one native window and waits for
 // outstanding requests before returning. The caller owns the Laravel app.

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 
@@ -17,57 +18,42 @@ import (
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 	"go.laravel.com/cookie"
-	"go.laravel.com/routing"
 	"go.laravel.com/web"
 )
 
-const prefix = "/desktop"
-
-// Routes is a Laravel package. Only its own routes require an in-process visit.
-type Routes func(*routing.Router, *config.Config)
-
-func (routes Routes) Register(app *laravel.Registrar) error {
-	app.Bare(routes.mount)
-	return nil
-}
-
-func (routes Routes) mount(root *routing.Router, cfg *config.Config) {
-	routes(root.Prefix(prefix).Middleware(web.MiddlewareFunc(localOnly)), cfg)
-}
-
-// WithSession uses Laravel's web middleware, including session and CSRF protection.
-func (routes Routes) WithSession() laravel.Package { return sessionRoutes{routes} }
-
-type sessionRoutes struct{ Routes }
-
-func (routes sessionRoutes) Register(app *laravel.Registrar) error {
-	app.Web(routes.mount)
-	return nil
-}
-
 type outlet struct{}
-type Page func(*Router)
+type Page func()
 
-func localOnly(r *web.Request, next web.Next) *web.Response {
-	if r.Value(outlet{}) == nil {
-		return web.Abort(404)
-	}
-	return next(r)
-}
+// IsNative identifies an in-process visit. HTTP headers cannot opt into it.
+func IsNative(r *web.Request) bool { return r.Value(outlet{}) != nil }
 
 // Render captures typed props on the request thread. Only the UI thread builds widgets.
-func Render[T any](r *web.Request, view func(*Router, T), props T) *web.Response {
-	page, ok := r.Value(outlet{}).(*Page)
+func Render[T any](view func(T), props T) *web.Response {
+	return web.NoContent().Then(func(r *web.Request, res *web.Response) error {
+		if page, ok := r.Value(outlet{}).(*Page); ok {
+			*page = func() { view(props) }
+		} else {
+			res.Status = http.StatusNotFound
+		}
+		return nil
+	})
+}
+
+var windows sync.Map // *ui.Context -> *Router, removed when the root unmounts
+
+// Current returns the navigation and form state of the calling MyGo view.
+func Current() *Router {
+	router, ok := windows.Load(ui.Current())
 	if !ok {
-		return web.Abort(http.StatusNotFound)
+		panic("desktop.Current called outside a mounted desktop window")
 	}
-	*page = func(router *Router) { view(router, props) }
-	return web.NoContent()
+	return router.(*Router)
 }
 
 // Router owns navigation and form state for one native window.
 type Router struct {
-	app     *laravel.App
+	ctx     context.Context
+	handler http.Handler
 	cookies *cookiejar.Jar
 	workers sync.WaitGroup
 	page    *ui.Signal[*Page]
@@ -78,21 +64,29 @@ type Router struct {
 }
 
 func New(app *laravel.App) *Router {
+	return NewWithHandler(app.Context(context.Background()), app)
+}
+
+// NewWithHandler lets a Laravel test client serve window requests with its own fakes and identity.
+func NewWithHandler(ctx context.Context, handler http.Handler) *Router {
 	jar, _ := cookiejar.New(nil)
-	return &Router{app: app, cookies: jar}
+	return &Router{ctx: ctx, handler: handler, cookies: jar}
 }
 func (router *Router) Wait()           { router.workers.Wait() }
 func (router *Router) Busy() bool      { return router.busy.Get() }
 func (router *Router) Message() string { return router.message.Get() }
 
 func (router *Router) Mount(path string) {
+	window := ui.Current()
+	windows.Store(window, router)
+	ui.OnCleanup(func() { windows.Delete(window) })
 	router.drafts = make(map[string]*ui.Signal[string])
 	router.page = ui.NewSignal[*Page](nil)
 	router.busy = ui.NewSignal(true)
 	router.message = ui.NewSignal("")
 	ui.Dynamic(func() {
 		if page := router.page.Get(); page != nil {
-			(*page)(router)
+			(*page)()
 			return
 		}
 		if router.Busy() {
@@ -129,11 +123,10 @@ func (router *Router) request(method, path string, input any) {
 	window := ui.Current()
 	current := router.path
 	router.workers.Go(func() {
-		page, err := router.dispatch(method, path, input)
+		page, path, err := router.dispatch(method, path, input)
 		created := method == http.MethodPost && err == nil
 		if err == nil && page == nil && method != http.MethodGet {
-			path = current
-			page, err = router.dispatch(http.MethodGet, path, nil)
+			page, path, err = router.dispatch(http.MethodGet, current, nil)
 			if err != nil {
 				err = fmt.Errorf("Saved, but refresh failed: %w", err)
 			}
@@ -155,23 +148,66 @@ func (router *Router) request(method, path string, input any) {
 
 // Dispatch runs the real middleware and validation stack in memory.
 func Dispatch(app *laravel.App, method, path string, input any) (Page, error) {
-	return New(app).dispatch(method, path, input)
+	page, _, err := New(app).dispatch(method, path, input)
+	return page, err
 }
 
-func (router *Router) dispatch(method, path string, input any) (Page, error) {
-	if !strings.HasPrefix(path, "/") {
-		return nil, errors.New("desktop paths must start with /")
+func (router *Router) dispatch(method, path string, input any) (Page, string, error) {
+	base, err := url.Parse(config.From(router.ctx).App.URL)
+	if err != nil {
+		return nil, "", err
 	}
-	var page Page
+	if !strings.HasPrefix(path, "/") {
+		return nil, "", errors.New("expected a local path")
+	}
+	for range 10 {
+		target, err := base.Parse(path)
+		if err != nil || target.Scheme != base.Scheme || target.Host != base.Host || target.User != nil || strings.HasPrefix(path, "//") || strings.Contains(target.Path, `\`) {
+			return nil, "", errors.New("refusing non-local navigation")
+		}
+		var page Page
+		rec, err := router.send(method, target, input, &page)
+		if err != nil {
+			return nil, "", err
+		}
+		switch rec.Code {
+		case 301, 302, 303, 307, 308:
+			path = rec.Header().Get("Location")
+			if path == "" {
+				return nil, "", errors.New("missing redirect target")
+			}
+			base = target
+			if rec.Code <= 303 {
+				method, input = http.MethodGet, nil
+			}
+			continue
+		case http.StatusNoContent:
+			if method == http.MethodGet && page == nil {
+				return nil, "", fmt.Errorf("no native page returned for %s", path)
+			}
+			return page, target.RequestURI(), nil
+		case http.StatusUnprocessableEntity:
+			var problem struct {
+				Message string `json:"message"`
+			}
+			if json.Unmarshal(rec.Body.Bytes(), &problem) == nil && problem.Message != "" {
+				return nil, "", errors.New(problem.Message)
+			}
+		}
+		return nil, "", fmt.Errorf("request failed (%d) for %s", rec.Code, target.Path)
+	}
+	return nil, "", errors.New("too many redirects")
+}
+
+func (router *Router) send(method string, target *url.URL, input any, page *Page) (*httptest.ResponseRecorder, error) {
 	var body bytes.Buffer
 	if input != nil {
 		if err := json.NewEncoder(&body).Encode(input); err != nil {
 			return nil, err
 		}
 	}
-	ctx := context.WithValue(context.Background(), outlet{}, &page)
-	base := strings.TrimRight(router.app.Config().App.URL, "/")
-	req, err := http.NewRequestWithContext(ctx, method, base+prefix+path, &body)
+	ctx := context.WithValue(context.Background(), outlet{}, page)
+	req, err := http.NewRequestWithContext(ctx, method, target.String(), &body)
 	if err != nil {
 		return nil, err
 	}
@@ -184,21 +220,7 @@ func (router *Router) dispatch(method, path string, input any) (Page, error) {
 		}
 	}
 	rec := httptest.NewRecorder()
-	router.app.ServeHTTP(rec, req)
+	router.handler.ServeHTTP(rec, req)
 	router.cookies.SetCookies(req.URL, rec.Result().Cookies())
-	if rec.Code == http.StatusUnprocessableEntity {
-		var problem struct {
-			Message string `json:"message"`
-		}
-		if json.Unmarshal(rec.Body.Bytes(), &problem) == nil && problem.Message != "" {
-			return nil, errors.New(problem.Message)
-		}
-	}
-	if rec.Code != http.StatusNoContent {
-		return nil, fmt.Errorf("Request failed (%d). Please try again.", rec.Code)
-	}
-	if method == http.MethodGet && page == nil {
-		return nil, fmt.Errorf("No page returned for %s", path)
-	}
-	return page, nil
+	return rec, nil
 }

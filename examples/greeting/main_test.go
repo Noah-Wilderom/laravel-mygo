@@ -22,7 +22,7 @@ func TestGreeting(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { app.Close() })
-	for path, want := range map[string]int{"/desktop": 404, "/api/status": 200} {
+	for path, want := range map[string]int{"/": 404, "/api/status": 200} {
 		rec := httptest.NewRecorder()
 		app.ServeHTTP(rec, httptest.NewRequest("GET", "http://localhost"+path, nil))
 		if rec.Code != want {

@@ -46,8 +46,8 @@ func (live[T]) Register(app *laravel.Registrar) error {
 
 // On delivers committed Laravel events on the UI thread until the current
 // MyGo component is disposed. Register Live[T]() before subscribing.
-func On[T any](router *Router, apply func(T)) {
-	s := laravel.ServicesOf[*stream[T]](router.app.Context(context.Background()))
+func On[T any](apply func(T)) {
+	s := laravel.ServicesOf[*stream[T]](Current().ctx)
 	sub := &subscription[T]{window: ui.Current(), apply: apply}
 	s.mu.Lock()
 	s.listeners[sub] = struct{}{}
