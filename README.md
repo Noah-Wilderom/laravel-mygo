@@ -54,6 +54,8 @@ For a native-only page, return `desktop.Render` directly. An ordinary HTTP reque
 
 Run `go mod tidy`, then `go run . mygo:dev`. The Laravel CLI equivalents are `laravel mygo:install`, `laravel mygo:dev` and `laravel mygo:build`. Complete normal Laravel setup first: generate `APP_KEY` and migrate if your session driver uses a database. Use `go run ./cmd/mygo` for a single development launch without watching files.
 
+For a local database owned by the installation, use `desktop.Launch(bootstrap.Options(), desktop.Migrate)` in `cmd/mygo/main.go`. Laravel runs `migrate --force` before the first window opens on every launch. It skips applied migrations and returns an error if a migration fails. For a shared server database, leave this off and migrate during deployment.
+
 ## Add a page
 
 Register `route.Get("/about", about.Show)` in `routes/web.go`. Return `desktop.Render(pages.About, laravel.Version)` from `about.Show`. In `resources/ui/pages/about.go`:

@@ -1,8 +1,10 @@
 package desktop
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,11 +14,13 @@ import (
 	"github.com/egoist/mygo/ui"
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
+	"go.laravel.com/console"
 	"go.laravel.com/crypt"
 )
 
 // Launch boots the application's usual Laravel options for a native window.
-func Launch(options laravel.Options) error {
+// Startup actions run before MyGo creates the window. An error stops launch.
+func Launch(options laravel.Options, startup ...func(*laravel.App) error) error {
 	if mygo.App.IsPackaged() && options.Env == nil && options.Config == nil {
 		dir, err := mygo.App.Path(mygo.PathUserData)
 		if err != nil {
@@ -32,10 +36,25 @@ func Launch(options laravel.Options) error {
 		return err
 	}
 	defer app.Close()
+	for _, start := range startup {
+		if err := start(app); err != nil {
+			return err
+		}
+	}
 	if err := Updater.Init(updater.Options{}); err != nil {
 		return err
 	}
 	return Run(app, "/", mygo.WindowOptions{Width: 900, Height: 680})
+}
+
+// Migrate applies pending Laravel migrations without an interactive prompt.
+// Use it with Launch for a database owned by this installation.
+func Migrate(app *laravel.App) error {
+	c := console.New(nil, io.Discard, io.Discard)
+	if err := app.Call(context.Background(), c, "migrate", "--force"); err != nil {
+		return fmt.Errorf("migrate database: %w", err)
+	}
+	return nil
 }
 
 // Installed apps must not load a .env from an arbitrary working directory.
