@@ -12,13 +12,18 @@ permissions:
 
 jobs:
   checks:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        check: [lint, test, security]
-    name: ${{ matrix.check }}
+        include:
+          - { os: ubuntu-latest, check: lint, platform: Linux }
+          - { os: ubuntu-latest, check: security, platform: Linux }
+          - { os: ubuntu-latest, check: test, platform: Linux }
+          - { os: windows-latest, check: test, platform: Windows }
+          - { os: macos-latest, check: test, platform: macOS }
+    name: ${{ matrix.check }} (${{ matrix.platform }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,8 +41,11 @@ jobs:
       - name: Run tests with race detection
         if: matrix.check == 'test'
         run: go test -race ./...
-      - name: Exercise the system webview
-        if: matrix.check == 'test'
+      - name: Exercise WebView2 or WKWebView
+        if: matrix.check == 'test' && runner.os != 'Linux'
+        run: go test -tags webview -count=1 -timeout 60s -v ./examples/webview
+      - name: Exercise WebKitGTK
+        if: matrix.check == 'test' && runner.os == 'Linux'
         env:
           WEBKIT_DISABLE_DMABUF_RENDERER: '1'
         run: |
